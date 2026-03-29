@@ -60,28 +60,6 @@ def remove_background(image: Image.Image, tolerance: int = 30) -> Image.Image:
     return Image.fromarray(result)
 
 
-def add_character_outline(matched_array: np.ndarray, bg_color=(255, 255, 255)) -> np.ndarray:
-    """Detect outer edge of the character (where background meets non-background)
-    and force those border pixels to black for a comic-style outline."""
-    h, w, _ = matched_array.shape
-
-    # Create mask of non-background (character) pixels
-    is_bg = np.all(matched_array == bg_color, axis=2)
-    is_char = ~is_bg
-
-    # Erode the character mask — pixels that are character but adjacent to background
-    # are the outline pixels
-    structure = ndimage.generate_binary_structure(2, 2)  # 8-connectivity
-    eroded = ndimage.binary_erosion(is_char, structure=structure)
-
-    # Outline = character pixels that were removed by erosion (outer edge)
-    outline = is_char & ~eroded
-
-    result = matched_array.copy()
-    result[outline] = [0, 0, 0]
-    return result
-
-
 def majority_filter(matched_array: np.ndarray, index_grid: np.ndarray,
                     palette_rgb_array: np.ndarray, radius: int = 1) -> tuple:
     """Apply a majority-vote filter to reduce single-pixel color noise.
@@ -104,13 +82,27 @@ def majority_filter(matched_array: np.ndarray, index_grid: np.ndarray,
 
 
 def match_to_palette(img_array, palette_rgb_array):
-    """Match each pixel to the nearest Perler color using Euclidean distance."""
+    """Match each pixel to the nearest Perler color using Euclidean distance.
+    Background pixels (close to white, RGB all > 200) are mapped directly to
+    the Perler White color to prevent them from becoming dark."""
     h, w, _ = img_array.shape
     pixels = img_array.reshape(-1, 3).astype(np.float64)
+
+    # Detect background pixels: all channels > 200 (near-white)
+    is_bg = np.all(pixels > 200, axis=1)
+
+    # Find the white palette index (closest to pure white)
+    white_dists = np.sum((palette_rgb_array - np.array([255.0, 255.0, 255.0])) ** 2, axis=1)
+    white_idx = int(np.argmin(white_dists))
+
     # Vectorized distance: (N, 1, 3) - (1, P, 3) -> (N, P)
     diff = pixels[:, np.newaxis, :] - palette_rgb_array[np.newaxis, :, :]
     dists = np.sum(diff ** 2, axis=2)
     indices = np.argmin(dists, axis=1)
+
+    # Override background pixels to white
+    indices[is_bg] = white_idx
+
     matched = palette_rgb_array[indices].astype(np.uint8)
     return matched.reshape(h, w, 3), indices.reshape(h, w)
 
@@ -142,38 +134,6 @@ def preprocess_for_pixel_art(image: Image.Image, contrast_level: str) -> Image.I
         result = result.filter(ImageFilter.EDGE_ENHANCE)
 
     return result
-
-
-def add_pixel_outlines(matched_array: np.ndarray, threshold: float) -> np.ndarray:
-    """Add black outlines between pixels that differ significantly in color.
-    Compares each pixel with its right and bottom neighbors; if the Euclidean
-    color distance exceeds `threshold`, the current pixel is darkened to black."""
-    h, w, _ = matched_array.shape
-    result = matched_array.copy().astype(np.float64)
-    arr = matched_array.astype(np.float64)
-
-    # Compute color distance to right neighbor
-    diff_right = np.zeros((h, w), dtype=np.float64)
-    diff_right[:, :-1] = np.sqrt(np.sum((arr[:, :-1] - arr[:, 1:]) ** 2, axis=2))
-
-    # Compute color distance to bottom neighbor
-    diff_down = np.zeros((h, w), dtype=np.float64)
-    diff_down[:-1, :] = np.sqrt(np.sum((arr[:-1, :] - arr[1:, :]) ** 2, axis=2))
-
-    # Mark border pixels: where either neighbor differs enough
-    border = (diff_right > threshold) | (diff_down > threshold)
-
-    # Also mark the "other side" of the border (right and bottom neighbors)
-    border_right = np.zeros_like(border)
-    border_right[:, 1:] = diff_right[:, :-1] > threshold
-    border_down = np.zeros_like(border)
-    border_down[1:, :] = diff_down[:-1, :] > threshold
-
-    all_borders = border | border_right | border_down
-
-    # Darken border pixels to black
-    result[all_borders] = [0, 0, 0]
-    return result.astype(np.uint8)
 
 
 def pixelate_image(image: Image.Image, grid_size: int) -> Image.Image:
@@ -247,16 +207,9 @@ if uploaded is not None:
     # Step 2: Majority-vote smoothing to reduce single-pixel color noise
     matched_array, index_grid = majority_filter(matched_array, index_grid, palette_rgb, radius=1)
 
-    # Step 3: Add black silhouette outline around character
-    outlined_array = add_character_outline(matched_array)
-
-    # Also add black outlines between distinct color regions
-    outline_threshold = {"Low": 80, "Medium": 55, "High": 35}[contrast_level]
-    outlined_array = add_pixel_outlines(outlined_array, outline_threshold)
-
-    # Build preview image (scaled up) — use outlined version for display
+    # Build preview image (scaled up)
     preview_scale = max(1, 512 // grid_size)
-    preview_img = Image.fromarray(outlined_array).resize(
+    preview_img = Image.fromarray(matched_array).resize(
         (grid_size * preview_scale, grid_size * preview_scale),
         Image.NEAREST,
     )
